@@ -28,8 +28,9 @@ script is still the preferred local entry point.
 ```
 
 The default data directory is `~/.smooth-caddy/` on Linux and Windows, which stores
-the database directly at `~/.smooth-caddy/smooth-caddy.db`. Exports always use
+the database directly at `~/.smooth-caddy/smooth-caddy.db`. Exports default to
 `~/smooth-caddy-export/`, including when `--data-dir` is specified.
+The archive JSON dialog allows a custom export path.
 
 ## Test
 
@@ -66,6 +67,9 @@ the database directly at `~/.smooth-caddy/smooth-caddy.db`. Exports always use
 - Data migrations and compatibility layers are permitted. Support starts from the first formal release; back up before migrations and reject writes to newer formats.
 - Current database format is 11 (backed-up migration from 2–10). Settings archive / JSON format is 5 (reads 1–5). Legacy batch metadata 1–5 is decoded read-only for one-time settings extraction. New runtime materials are ephemeral, not persistent batches. Persist stable identifiers, never translated labels.
 - Public repository, MIT project license; preserve third-party license obligations. Keep private data, backups, caches and generated exports out of Git.
+- Verify requested changes. Build only when requested. Release and preview builds require a clean working tree. Use `tools/build_release.py --preview` for untagged previews. Do not create release tags or push unless requested.
+
+## Architecture and interaction
 
 - SSH paths are independent of business upstreams: `ssh_hops` stores one IP per hop in a singleton list; host trust is scoped to the route prefix.
 
@@ -76,8 +80,6 @@ the database directly at `~/.smooth-caddy/smooth-caddy.db`. Exports always use
 - Regions hold TLS source and mTLS defaults only. Site-region Service overrides use null for inheritance. Node regions independently own HTTP/HTTPS/relay ports; HTTP is redirect-only.
 
 - Prefer visible radio candidates for small exclusive choices and checkboxes for booleans; avoid dropdowns when practical.
-
-- Verify user-requested changes, but build packages only when requested. For requested local builds, use an explicitly local/dirty build identity for uncommitted work; do not create release tags or push unless requested.
 
 - Origin HTTPS verification belongs to each Site, defaults off, and is edited alongside its source URL. Migrate the former global value to existing sites without changing behavior.
 

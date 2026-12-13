@@ -27,9 +27,9 @@ One instance manages one network. It does not configure DNS resolution, NAT, or 
 | Run the management application | Linux x64 (glibc 2.35+), Windows x64 |
 | Managed nodes | Debian 13, OpenWrt 25.12; amd64, arm64, armv7, 386 |
 
-Download and extract the archive, then start the application. Follow the prompts to set an application password and create a private CA, configure your regions, nodes, and sites, and deploy. See [Configure your first network (Chinese)](docs/usage.md#配置第一个网络) for the walkthrough.
+Extract the archive on your management computer. Run `./smooth-caddy` on Linux or `.\smooth-caddy.exe` on Windows. Set an application password, create a private CA, and replace the sample addresses with your own. Use the buttons on the left of the deployment page to deploy one node. Check access before deploying the others. See [Configure your first network (Chinese)](docs/usage.md#配置第一个网络) for the walkthrough.
 
-The interface defaults to your system language, with Simplified Chinese and English available. Choose a language in Settings → Language; changes take effect on next launch. A terminal of about 140 columns by 40 rows is recommended. Data is stored in `~/.smooth-caddy/` by default, and exports go to `~/smooth-caddy-export/`.
+The interface defaults to your system language, with Simplified Chinese and English available. Press F9 or select **中/EN** in the top navigation bar; changes take effect on next launch. A terminal of about 140 columns by 40 rows is recommended. Data is stored in `~/.smooth-caddy/` by default, and exports go to `~/smooth-caddy-export/`.
 
 Public TLS currently supports Alibaba Cloud DNS and DNSPod. Let's Encrypt uses the **staging environment** by default; switch to production before using certificates for real services.
 

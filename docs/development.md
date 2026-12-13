@@ -39,13 +39,19 @@ py -3 -m venv .venv
 .venv/bin/python -m unittest discover -s tests
 ```
 
-可用 `CADDY_TEST_BINARY=/path/to/caddy .venv/bin/python -m unittest discover -s tests -p test_relay.py` 运行本机真实 Caddy 中继集成测试（已验证 Caddy 2.11.7）；未设置该变量时跳过真实进程测试。主机不支持 IPv6 回环时，仅跳过中继测试中的 IPv6 跳转检查，仍验证 IPv4 转发和双向认证。
+本机装有 Caddy 时，可将以下路径换成实际可执行文件，额外验证共享监听、中继双向认证和路径限制。
+
+```bash
+CADDY_TEST_BINARY=/path/to/caddy .venv/bin/python -m unittest tests.test_https_policy tests.test_relay tests.test_site_paths
+```
+
+已验证 Caddy 2.11.7。未设置该变量时跳过真实进程测试。主机不支持 IPv6 回环时，仅跳过中继测试中的 IPv6 跳转检查，仍验证 IPv4 转发和双向认证。
 
 自动测试使用临时数据及网络／SSH 替身，覆盖业务和 TUI 回归，不代表真实 DNS、所有目标设备、自启动、恢复或跨架构兼容性均已验收。当前不声明未经验证的平台支持范围。
 
 ### 跨平台测试规则
 
-主分支提交会通过 Release 工作流运行 Linux / Windows Python 3.13 测试并打包，全部成功后正式发布。面向主分支的 PR 只运行测试。失败不会自动重试，测试日志和构建产物作为 Actions Artifact 保留 14 天。
+主分支提交会通过 Release 工作流运行 Linux / Windows Python 3.13 测试并打包，全部成功后正式发布。面向主分支的 PR 只运行测试。仅 Release 工作流自动执行源码审计。Windows 预览工作流只上传预览产物，不单独上传测试日志。失败不会自动重试，测试日志和构建产物作为 Actions Artifact 保留 14 天。
 
 - 异步界面使用 `tests.support.wait_for_screen` 等待目标弹窗及控件挂载，使用 `wait_until` 等待明确的操作结果；超时要说明等待的状态。不要把一次刷新或固定休眠当作就绪保证。
 - Python 子进程使用 `tests.support.run_python`：统一工作目录、UTF-8、超时及退出码／双输出诊断。需要二进制输入输出的 OpenSSL、安装脚本测试保留字节流，但也必须设置超时。
@@ -53,15 +59,19 @@ py -3 -m venv .venv
 - 每个用例使用临时目录并关闭数据库、子进程及异步任务。修改环境、语言或模拟对象时用上下文管理器或 `addCleanup` 恢复。英文 UI 在独立子进程中设置语言后再导入 UI 类。
 - 初始化挂载通过事件门控模拟延迟，验证等待条件；不靠整套测试重试掩盖竞态。真实 Caddy 集成测试仍需显式配置 `CADDY_TEST_BINARY`，普通 CI 的跳过项不代表已验收。
 
+### 界面维护
+
+表格列宽由 `app/tui/widgets.py` 的共用 DataTable 计算。新增列使用 min_width／max_width 声明内容宽度限制，不再传固定 width 或在页面自行测量数据；统一计算路径同时负责换行后的行高，左右 cell_padding 不包含在限制中。证书树的 Rich Table 同样使用内容宽度与上下限，不扩展填满。
+
 ## 仓库范围
 
-仓库仅包含入口、`app/` 源码、合成数据测试、当前文档、构建脚本、GitHub 工作流及许可证。真实运行数据、`data.bak/` 等备份、证书、凭据、工具缓存、导出物与本地产物不得提交。发布归档通过 GitHub Releases 分发，不进入源码历史。发布前运行 `python tools/audit_source.py` 检查 Git 跟踪范围和常见凭据模式；测试仅使用合成凭据。
+仓库仅包含入口、`app/` 源码、合成数据测试、当前文档、构建脚本、GitHub 工作流及许可证。真实运行数据、`data.bak/` 等备份、证书、凭据、工具缓存、导出物与本地产物不得提交。发布归档通过 GitHub Releases 分发，不进入源码历史。发布前运行 `.venv/bin/python tools/audit_source.py` 检查 Git 跟踪范围和常见凭据模式；测试仅使用合成凭据。
 
 ## 版本与发布约定
 
 仓库按公开项目维护，本项目采用 [MIT 许可证](../LICENSE)；第三方依赖继续遵循各自许可证。
 
-- 发布标签为 `vX.Y.Z`，初始标签为 `v0.1.0`。构建产物版本为 `X.Y.Z.commit`，`commit` 为对应提交的短哈希，例如 `0.1.0.a1b2c3d4`。
+- 发布标签为 `vX.Y.Z`，初始标签为 `v0.1.0`。构建产物版本为 `X.Y.Z.commit`，`commit` 为对应提交哈希的前 8 位，例如 `0.1.0.a1b2c3d4`。
 - 主分支提交默认在现有最高正式标签上增加 `Z`；无正式标签时从 `v0.1.0` 开始。非主分支提交和 PR 不正式发布。
 - 增加 `Y` 必须由用户主动指定，不根据数据库、设置存档／JSON 或部署包格式变化自动决定。用户指定版本时，在提交说明中加入唯一一行 `Release-Version: 0.7.0`（不带 `v`）；版本必须高于现有正式标签。备份、迁移与拒绝向新格式写入的约束不变。`X` 暂时保持 `0`。
 - Release 工作流固定触发提交，选择版本后在构建环境创建本地标签，通过 `tools/build_release.py --tag vX.Y.Z` 显式传入构建身份，不覆盖 GitHub 的保留环境变量。测试、构建和来源证明全部成功后才在 GitHub 创建同名正式标签；不修改源码中的版本常量。
@@ -80,23 +90,44 @@ py -3 -m venv .venv
 
 GitHub 构建在上传前为最终压缩包生成构建来源证明（Attestation）。通过 Actions 的 OIDC 身份自动签名，无须维护签名私钥或新增仓库 Secret；证明失败会阻止发布。此机制不属于 Windows 代码签名。
 
-下载发布压缩包后，可用 GitHub CLI 联网验证其来源：
+### 验证下载包
+
+从同一 Release 下载压缩包及同名 `.sha256` 文件。在下载目录执行下列命令，先将示例名称换成实际文件名。
+
+Linux 使用校验清单检查文件内容。
 
 ```bash
-gh attestation verify <下载的压缩包路径> --repo JerryFecl3/smooth-caddy
+archive='smooth-caddy-0.6.4.6efadaef-linux-amd64.tar.gz'
+sha256sum -c "$archive.sha256"
+```
+
+Windows PowerShell 比较文件哈希，结果应为 `True`。
+
+```powershell
+$archive = 'smooth-caddy-0.6.4.6efadaef-windows-amd64.zip'
+$expected = ((Get-Content "$archive.sha256" -First 1) -split '\s+')[0]
+(Get-FileHash $archive -Algorithm SHA256).Hash -eq $expected
+```
+
+如果校验失败，请先停止安装并重新下载。要验证构建来源，可用 GitHub CLI 联网检查同一个压缩包。
+
+```bash
+gh attestation verify "$archive" --repo JerryFecl3/smooth-caddy
 ```
 
 验证对象是原始压缩包，SHA-256 校验文件仍然保留。来源证明仅适用于启用此流程后由 GitHub Actions 构建的发布物；现有旧包和本地构建不会自动获得证明。详见 [GitHub 构建来源证明文档](https://docs.github.com/en/actions/how-tos/secure-your-work/use-artifact-attestations/use-artifact-attestations)。
 
 ## 构建发布物
 
-在对应目标平台的原生 Python 环境中执行。要求工作区干净，当前提交具有唯一的 `vX.Y.Z` 标签：
+在对应目标平台的原生 Python 环境中执行。正式与预览构建都要求工作区干净。以下默认构建要求当前提交具有唯一的 `vX.Y.Z` 标签：
 
 ```bash
 .venv/bin/python -m pip install -r requirements-build.txt
 .venv/bin/python -m pip install -e .
 .venv/bin/python tools/build_release.py
 ```
+
+如需指定当前提交已有的标签，在构建命令后加 `--tag vX.Y.Z`。未打标签的干净提交可使用 `.venv/bin/python tools/build_release.py --preview`。两种参数互斥，本地打包不会发布。
 
 输出位于 `dist/`，命名为 `smooth-caddy-<版本>-<系统>-<架构>`。Linux 生成 `.tar.gz`，Windows 生成 `.zip`；压缩包含单文件程序、说明、许可证目录和 `build-info.json`，旁边提供 SHA-256 校验文件。Linux 和 Windows 的 x64 构建在 GitHub Actions 分别测试；ARM 不在本阶段发布范围。
 
@@ -106,22 +137,20 @@ gh attestation verify <下载的压缩包路径> --repo JerryFecl3/smooth-caddy
 
 ## Windows 预览构建
 
-Windows 验证包：推送 `preview/**` 分支会运行 Windows x64 测试和 `tools/build_release.py --preview`，产物保存在 Actions Artifacts 中 14 天，不创建 Release。预览版本以 `preview.<提交哈希>` 标识，要求干净工作区，无需版本标签。
+Windows 验证包：推送 `preview/**` 分支会运行 Windows x64 测试和 `tools/build_release.py --preview`，产物保存在 Actions Artifacts 中 14 天，不创建 Release。预览版本以 `preview.<提交哈希前12位>` 标识，要求干净工作区，无需版本标签。
 
 ## 第三方许可与服务
 
 本项目采用 [MIT 许可证](../LICENSE)；第三方项目保持各自授权，详见 [第三方声明](../THIRD_PARTY_NOTICES.md)。
 
-节点代理使用 [Caddy](https://github.com/caddyserver/caddy)，许可证为 [Apache-2.0](https://github.com/caddyserver/caddy/blob/master/LICENSE)。本程序下载官方标准版二进制，离线 package 及部分 SSH 部署包会携带该二进制。分发这些包时，应随附所用版本的许可证，并保留适用的版权、归属及上游 NOTICE 声明（如有）；不能仅用网页链接代替随包许可文本。
+节点代理使用 [Caddy](https://github.com/caddyserver/caddy)，许可证为 [Apache-2.0](https://github.com/caddyserver/caddy/blob/master/LICENSE)。本程序下载官方标准版二进制，离线部署包及部分 SSH 部署包会携带该二进制。分发这些包时，应随附所用版本的许可证，并保留适用的版权、归属及上游 NOTICE 声明（如有）；不能仅用网页链接代替随包许可文本。
 
 公共证书申请调用 [lego](https://github.com/go-acme/lego)，其许可证为 [MIT](https://github.com/go-acme/lego/blob/master/LICENSE)。申请使用 Let’s Encrypt 服务，程序调用 lego 时传入接受条款选项，使用者应阅读其[订户协议及相关文件](https://letsencrypt.org/repository/)。软件许可证与证书服务条款是不同事项。
 
-正式发布前，按实际分发内容整理第三方声明：
+每次发布前按实际分发内容核对第三方声明：
 
 - 独立程序：Python 运行时、Textual、AsyncSSH、cryptography 及实际收录的传递依赖和原生库。
 - 附带工具或部署包：Caddy、lego 及相应二进制包含的依赖。
 - 每项记录版本、来源和许可证，随包提供要求保留的许可与版权文本；若修改上游文件，按其条款标明修改。
 
 发布脚本自动收集 Python、已安装依赖及可识别的系统库许可文本，并随包携带；收集结果和无法自动确认的项目记录在 build-info.json。携带 Caddy 的部署包同时包含 Caddy 和 Go 的许可文本。分发前仍需核对所选版本的额外声明。
-
-表格列宽由 app/tui/widgets.py 的共用 DataTable 计算。新增列使用 min_width／max_width 声明内容宽度限制，不再传固定 width 或在页面自行测量数据；统一计算路径同时负责换行后的行高，左右 cell_padding 不包含在限制中。证书树的 Rich Table 同样使用内容宽度与上下限，不扩展填满。
