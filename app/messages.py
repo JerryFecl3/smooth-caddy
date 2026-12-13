@@ -407,6 +407,7 @@ EN = {
  '部署退出码：{0}': 'Deployment exit code: {0}',
  '：临时文件清理失败 ': ': temporary file cleanup failed ',
  '上传文件哈希不符': 'Uploaded file hash mismatch',
+ '未收到安装退出码，部署结果待确认': 'No installation exit code received. Deployment status is unconfirmed.',
  '部署结果未确认。请在节点检查后选择跳过或停止；不会自动重复部署': 'Deployment result is unconfirmed. Check the node, then skip or stop; '
                                     'deployment will not be repeated automatically',
  '标准输出': 'stdout',

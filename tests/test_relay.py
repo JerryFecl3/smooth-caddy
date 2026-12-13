@@ -2,6 +2,7 @@ from tests.legacy_batches import legacy_batch
 """Shared relay identity, versioned topology migration, and optional real Caddy traffic."""
 from contextlib import closing
 from copy import deepcopy
+import errno
 import http.client
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 import json
@@ -93,7 +94,17 @@ class CaddyRelayTests(unittest.TestCase):
             for node in cfg.nodes:
                 node.platform='debian_13';node.arch='amd64';node.ssh_hops=[['127.0.0.1']]
                 node.areas[rid]=Listen(True,['127.0.0.1'],[port(),port(),port()],relay_enabled=True)
-            cfg.nodes[0].areas[rid].ips=['0.0.0.0','::']
+            # A Python build with IPv6 support may run on an IPv4-only kernel.
+            addresses = ['0.0.0.0']
+            try:
+                with socket.socket(socket.AF_INET6) as probe:
+                    probe.bind(('::1', 0))
+            except OSError as error:
+                if error.errno not in (errno.EAFNOSUPPORT, errno.EPROTONOSUPPORT, errno.EADDRNOTAVAIL):
+                    raise
+            else:
+                addresses.append('::')
+            cfg.nodes[0].areas[rid].ips = addresses
             relay_port=int(cfg.nodes[1].areas[rid].ports[2])
             cfg.nodes[0].upstream_url=f'https://127.0.0.1:{relay_port}'
             for i,site in enumerate(cfg.sites):
@@ -129,14 +140,16 @@ class CaddyRelayTests(unittest.TestCase):
                         except OSError:
                             if time.monotonic()>deadline:raise
                             time.sleep(.05)
-                for host in ('127.0.0.1','::1'):
-                    conn=http.client.HTTPConnection(host,int(cfg.nodes[0].areas[rid].ports[0]),timeout=3)
-                    try:
-                        conn.request('GET','/check?q=1',headers={'Host':'web.test:18443'})
-                        response=conn.getresponse();body=response.read()
-                        self.assertEqual(response.status,308,body)
-                        self.assertIn('https://web.test:',response.getheader('Location'))
-                    finally:conn.close()
+                for host in ('127.0.0.1', '::1'):
+                    with self.subTest(redirect_host=host):
+                        if host == '::1' and '::' not in addresses:
+                            self.skipTest('IPv6 loopback unavailable')
+                        http_port = int(cfg.nodes[0].areas[rid].ports[0])
+                        with closing(http.client.HTTPConnection(host, http_port, timeout=3)) as conn:
+                            conn.request('GET', '/check?q=1', headers={'Host': 'web.test:18443'})
+                            response = conn.getresponse()
+                            self.assertEqual(response.status, 308, response.read())
+                            self.assertIn('https://web.test:', response.getheader('Location'))
                 # A valid client not represented by any configured node is accepted.
                 external=app.certificates.leaf('relay','Unlisted relay client',client=True)
                 user=app.certificates.leaf('client','User',client=True)

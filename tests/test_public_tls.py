@@ -52,6 +52,23 @@ class PublicTLSTests(unittest.TestCase):
         with self.assertRaisesRegex(ValueError,'域名已存在'):self.create()
         self.service.configure(True,'')
         self.assertEqual(len(self.service.list()),2)
+
+    def test_list_batches_queries_and_preserves_order_and_environment(self):
+        first, removed, last = [self.create(f'{i}.example.com') for i in range(3)]
+        self.service.move(last, -1)
+        self.service.move(last, -1)
+        self.service.delete(removed)
+        self.issue(first)
+        for staging in (True, False):
+            self.service.configure(staging, '')
+            expected = [self.service.get(key) for key in (last, first)]
+            queries = []
+            self.app.store.db.set_trace_callback(queries.append)
+            try:
+                self.assertEqual(self.service.list(), expected)
+            finally:
+                self.app.store.db.set_trace_callback(None)
+            self.assertLessEqual(len(queries), 4)
     def test_shared_credentials_and_isolated_results(self):
         identity=self.create()
         self.issue(identity)

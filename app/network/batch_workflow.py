@@ -29,14 +29,19 @@ class BatchWorkflow:
 
     def inspect(self, config):
         errors=configuration_errors(config);matches={};pending={}
-        inventory=self.app.public_tls.list()
+        sites = public_sites(config)
+        if not sites:
+            return ValidationReport(errors, matches, pending)
+        inventory = {item['domain']: item for item in self.app.public_tls.list()}
         checked={}
-        for site in public_sites(config):
+        for site in sites:
             try:domain=canonical_domain(site.domain)
             except ValueError:continue
-            exact=[i for i in inventory if i['domain']==domain]
-            wildcard=[i for i in inventory if i['wildcard'] and domain.partition('.')[2]==i['domain']]
-            item=next(iter(exact or wildcard),None)
+            item = inventory.get(domain)
+            if item is None:
+                parent = inventory.get(domain.partition('.')[2])
+                if parent and parent['wildcard']:
+                    item = parent
             key=('sites',site.id,'tls_source')
             if item is None:errors[key]=[tr('没有匹配的公共证书配置')];continue
             matches[site.id]=item

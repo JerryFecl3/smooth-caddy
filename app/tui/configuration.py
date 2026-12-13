@@ -4,7 +4,7 @@ from copy import deepcopy
 from .widgets import DataTable
 from .dialogs import Field, Form
 from .labels import options as labeled_options
-from ..network.models import Listen, Service, MODES, PORTS, PLATFORMS, ARCHES, duplicate_domain, parse_ssh_path, relay_endpoint, binding_addresses, configuration_errors
+from ..network.models import Listen, Service, PLATFORMS, ARCHES, duplicate_domain, parse_ssh_path, binding_addresses, configuration_errors
 
 
 def edit_configuration(self):
@@ -38,7 +38,7 @@ def edit_configuration(self):
         else:
             a = deepcopy(obj.areas.get(r.id, Listen()))
             fields = [Field('enabled', tr('区域监听'), a.enabled, boolean=True, checkbox_label=tr('启用此区域')), Field('ips', tr('绑定地址（每行一个 IP，共用端口）'), '\n'.join(a.ips), multiline=True, placeholder=tr('0.0.0.0：全部 IPv4；::：全部 IPv6'))]
-            for i,(title,default,value) in enumerate(zip(('HTTP',PORTS[0]),('80','443'),a.ports[:2])):
+            for i,(title,default,value) in enumerate(zip(('HTTP','HTTPS'),('80','443'),a.ports[:2])):
                 fields.extend([Field(f'override{i}',tr('覆盖 HTTP 端口（仅跳转至 HTTPS）') if i == 0 else tr('覆盖 HTTPS 端口'),value!=default,boolean=True),
                                Field(f'port{i}',title+tr(' 端口'),value)])
             fields.extend([Field('relay_enabled',tr('启用中继服务'),a.relay_enabled,boolean=True),

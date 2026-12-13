@@ -39,6 +39,20 @@ class SecurityTests(unittest.TestCase):
         self.assertFalse(app.security.unlocked)
         app.security.unlock('initial');app.create('sites','Allowed')
 
+    def test_password_confirmation_does_not_change_session_or_keep_plaintext(self):
+        security = self.app.security
+        security.setup('initial')
+        self.assertNotIn('initial', vars(security).values())
+        with self.assertRaises(ValueError):
+            security.verify_password('incorrect')
+        self.assertTrue(security.unlocked)
+        security.lock()
+        security.verify_password('initial')
+        self.assertFalse(security.unlocked)
+        security.unlock('initial')
+        security.change_password('replacement')
+        self.assertNotIn('replacement', vars(security).values())
+
     def test_all_keys_encrypted_and_password_rotation_preserves_identities(self):
         client=self.provision();app=self.app
         root=app.certificates.public('root');public=app.ssh.public()

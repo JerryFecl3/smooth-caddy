@@ -54,19 +54,34 @@ class PublicTLS:
         if email and ('@' not in email or any(c.isspace() for c in email)):raise ValueError(tr('联系邮箱格式无效'))
         with self.security._mutex,self.store.transaction():self._put(PREFIX+'settings',{'staging':bool(staging),'email':email})
 
+    def _ordered_items(self):
+        """Keep stored order, then append older records without an order entry."""
+        rows = self.store.db.execute(
+            'SELECT value FROM secrets WHERE name LIKE ? ORDER BY rowid', (PREFIX + 'item/%',))
+        items = {}
+        for (payload,) in rows:
+            item = self._check_item(json.loads(payload))
+            items[item['id']] = item
+        order = self._get(PREFIX + 'order', [])
+        return {key: items[key] for key in [*order, *items] if key in items}
+
     def list(self):
         with self.security._mutex:
-            rows=self.store.db.execute('SELECT value FROM secrets WHERE name LIKE ? ORDER BY rowid',(PREFIX+'item/%',)).fetchall()
-            identities = [json.loads(row[0])['id'] for row in rows]
-            order = self._get(PREFIX+'order', [])
-            identities = [identity for identity in order if identity in identities] + [identity for identity in identities if identity not in order]
-            return [self.get(identity) for identity in identities]
+            items = self._ordered_items()
+            if not items:
+                return []
+            env = self.environment()
+            rows = self.store.db.execute(
+                'SELECT name, value FROM secrets WHERE name LIKE ?', (PREFIX + 'result/%/' + env,))
+            results = {name: json.loads(value) for name, value in rows}
+            return [self._record(item, results.get(self._result_name(key, env)), env)
+                    for key, item in items.items()]
 
     def move(self, identity, offset):
         if offset not in (-1, 1): raise ValueError('Invalid move')
         with self.security._mutex, self.store.transaction():
             self.security.require()
-            order = [item['id'] for item in self.list()]
+            order = list(self._ordered_items())
             index = order.index(identity)
             target = index + offset
             if not 0 <= target < len(order): return False
@@ -77,13 +92,28 @@ class PublicTLS:
     def environment(self, staging=None):
         return 'staging' if (self.settings()['staging'] if staging is None else staging) else 'production'
 
-    def get(self,identity,staging=None):
-        value=self._get(PREFIX+'item/'+identity)
-        if value is None:raise ValueError(tr('证书记录不存在'))
-        if 'staging' in value:raise ValueError(tr('公共 TLS 数据格式不受支持，请先进行一次性转换'))
-        env=self.environment(staging)
-        result=self._get(PREFIX+'result/'+identity+'/'+env,{'expires':'','certificate':'','error':''})
-        return dict(value,**result,staging=env=='staging')
+    @staticmethod
+    def _result_name(identity, env):
+        return f'{PREFIX}result/{identity}/{env}'
+
+    @staticmethod
+    def _check_item(item):
+        if item is None:
+            raise ValueError(tr('证书记录不存在'))
+        if 'staging' in item:
+            raise ValueError(tr('公共 TLS 数据格式不受支持，请先进行一次性转换'))
+        return item
+
+    @staticmethod
+    def _record(item, result, env):
+        if result is None:
+            result = {'expires': '', 'certificate': '', 'error': ''}
+        return dict(item, **result, staging=env == 'staging')
+
+    def get(self, identity, staging=None):
+        item = self._check_item(self._get(PREFIX + 'item/' + identity))
+        env = self.environment(staging)
+        return self._record(item, self._get(self._result_name(identity, env)), env)
 
     def secret(self,identity,staging=None):
         row=self.store.db.execute('SELECT value FROM secrets WHERE name=?',(SECRET+identity,)).fetchone()
@@ -100,7 +130,7 @@ class PublicTLS:
             self.store.db.execute('INSERT OR REPLACE INTO secrets VALUES (?,?)',(name,self.security.encrypt(json.dumps(material).encode())))
 
     def _put_result(self,identity,value,staging=None):
-        self._put(PREFIX+'result/'+identity+'/'+self.environment(staging),
+        self._put(self._result_name(identity, self.environment(staging)),
                   {k:value[k] for k in ('expires','certificate','error')})
 
     def save(self,domain,wildcard,provider,credential_id,credential_key,identity=None):
@@ -113,10 +143,11 @@ class PublicTLS:
             raise ValueError(tr('请输入域名，不含协议、路径或 *'))
         if provider not in PROVIDERS:raise ValueError(tr('请选择 DNS 服务商'))
         with self.security._mutex,self.store.transaction():
-            order = [item['id'] for item in self.list()]
-            old=self.get(identity) if identity else None
-            for item in self.list():
-                if item['id']!=identity and item['domain']==domain :raise ValueError(tr('域名已存在'))
+            items = self._ordered_items()
+            order = list(items)
+            old = self._check_item(items.get(identity)) if identity else None
+            if any(item['id'] != identity and item['domain'] == domain for item in items.values()):
+                raise ValueError(tr('域名已存在'))
             secret=self.secret(identity) if old else {'files':{}}
             credential_id=credential_id.strip() or (secret.get('credential_id','') if old and old['provider']==provider else '')
             credential_key=credential_key.strip() or (secret.get('credential_key','') if old and old['provider']==provider else '')
@@ -136,7 +167,7 @@ class PublicTLS:
         with self.security._mutex,self.store.transaction():
             self.security.require();self.get(identity)
             names=[PREFIX+'item/'+identity,SECRET+identity]
-            for env in ('staging','production'):names.extend([PREFIX+'result/'+identity+'/'+env,SECRET+identity+'/'+env])
+            for env in ('staging','production'):names.extend([self._result_name(identity,env),SECRET+identity+'/'+env])
             self.store.db.executemany('DELETE FROM secrets WHERE name=?',[(name,) for name in names])
 
     def state(self,item):
@@ -222,7 +253,7 @@ class PublicTLS:
             items=[self.get(identity) for identity in dict.fromkeys(identities)]
         if not items:raise ValueError(tr('没有可申请的证书'))
         if any(item['staging']!=staging for item in items):raise ValueError(tr('证书环境已变化，请重新确认'))
-        plan=certificate_plan(items);steps=plan.steps
+        plan=certificate_plan(items)
         cancel=cancel or threading.Event()
         if cancel.is_set():raise TaskCancelled(tr('已停止申请'))
         for index in range(len(items)):task_progress(plan.event(plan.ids[index],tr('等待中'),'pending'))

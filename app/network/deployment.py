@@ -6,7 +6,8 @@ from dataclasses import dataclass
 import shlex
 import re
 import asyncssh
-from .models import ssh_route
+from .models import ARCHES, Configuration, ssh_route
+from .task_progress import TaskCancelled
 from .plans import deployment_plan
 
 @dataclass(frozen=True)
@@ -103,76 +104,106 @@ class SSH:
                 conn.close();await conn.wait_closed()
 
 
+def _remote_package(node_id, version):
+    return f'/tmp/smooth-caddy-{node_id}-{version}.run'
+
+
+def _install_directory(platform):
+    return '/usr/local/lib/smooth-caddy' if platform == 'debian_13' else '/usr/lib/smooth-caddy'
+
+
+async def _confirm_install(conn, platform, version):
+    helper = _install_directory(platform) + '/manage'
+    result = await conn.run(shlex.quote(helper) + ' status', check=False)
+    lines = result.stdout.splitlines()
+    if result.exit_status != 0 or f'selected={version}' not in lines or 'state=running' not in lines:
+        raise ValueError(tr('部署结果未确认。请在节点检查后选择跳过或停止；不会自动重复部署'))
+
+
+async def _install(conn, remote, platform):
+    result = await conn.run('sh ' + shlex.quote(remote) + ' --take-over', check=False)
+    if result.exit_status is None:
+        raise ConnectionError(tr('未收到安装退出码，部署结果待确认'))
+    if result.exit_status == 0:
+        return
+    message = tr('部署退出码：{0}', result.exit_status)
+    for label, output in [(tr('标准输出'), result.stdout), (tr('标准错误'), result.stderr)]:
+        if output:
+            message += '\n' + label + '：\n' + output[-2000:]
+    command = ('journalctl -u smooth-caddy.service -n 20 --no-pager'
+               if platform == 'debian_13' else 'logread -e caddy | tail -n 20')
+    try:
+        diagnostics = await asyncio.wait_for(conn.run(command, check=False), 10)
+        if diagnostics.stdout:
+            message += tr('\n服务日志：\n') + diagnostics.stdout[-5000:]
+    except Exception:
+        message += tr('\n无法读取服务日志')
+    raise ValueError(message)
+
+
 class Deployment:
-    def __init__(self, application): self.app=application
+    def __init__(self, application):
+        self.app = application
+
+    async def _upload(self, conn, release, package, remote):
+        local = self.app.releases.directory(release) / package.filename
+        # SCP works with Dropbear without requiring an SFTP server.
+        await asyncssh.scp(str(local), (conn, remote))
+        result = await conn.run('sha256sum ' + shlex.quote(remote), check=True)
+        if result.stdout.split()[:1] != [package.digest]:
+            raise ValueError(tr('上传文件哈希不符'))
 
     async def run(self, release, confirm_host, decide, progress):
         self.app.security.require()
-        from .models import Configuration
         self.app.releases.check_packages(release)
-        config=Configuration.from_dict(release.configuration)
-        routes={p.node_id:ssh_route(config,p.node_id) for p in release.packages}
-        statuses={p.node_id:'waiting' for p in release.packages}
-        uploaded=set();stopped=False
-        def notify(identity,status):progress(deployment_update(identity,stage,status))
-        for stage in ('upload','install'):
+        config = Configuration.from_dict(release.configuration)
+        routes = {p.node_id: ssh_route(config, p.node_id) for p in release.packages}
+        statuses = {p.node_id: 'waiting' for p in release.packages}
+
+        for stage in ('upload', 'install'):
             for package in release.packages:
-                if stage=='install' and package.node_id not in uploaded:continue
-                uncertain=False
+                identity = package.node_id
+                if stage == 'install' and statuses[identity] != 'uploaded':
+                    continue
+                remote = _remote_package(identity, release.version)
+                uncertain = False
                 while True:
-                    notify(package.node_id,'uploading' if stage=='upload' else 'checking' if uncertain else 'deploying')
-                    remote=f'/tmp/smooth-caddy-{package.node_id}-{release.version}.run'
-                    helper='/usr/local/lib/smooth-caddy/manage' if package.platform=='debian_13' else '/usr/lib/smooth-caddy/manage'
+                    active = 'uploading' if stage == 'upload' else 'deploying'
                     try:
-                        async with self.app.ssh.connect(routes[package.node_id],confirm_host) as conn:
-                            if stage=='upload':
-                                local=str(self.app.releases.directory(release)/package.filename)
-                                # SCP protocol works with Dropbear without requiring an SFTP server.
-                                await asyncssh.scp(local,(conn,remote))
-                                result=await conn.run('sha256sum '+shlex.quote(remote),check=True)
-                                if result.stdout.split()[0]!=package.digest:raise ValueError(tr('上传文件哈希不符'))
-                                uploaded.add(package.node_id);statuses[package.node_id]='uploaded'
-                            else:
-                                if uncertain:
-                                    result=await conn.run(shlex.quote(helper)+' status',check=False)
-                                    if result.exit_status==0 and 'selected='+release.version in result.stdout and 'state=running' in result.stdout:
-                                        statuses[package.node_id]='success';notify(package.node_id,'success');break
-                                    # A query that cannot prove completion is a decision, not permission to rerun.
-                                    raise ValueError(tr('部署结果未确认。请在节点检查后选择跳过或停止；不会自动重复部署'))
-                                result=await conn.run('sh '+shlex.quote(remote)+' --take-over',check=False)
-                                if result.exit_status != 0:
-                                    message = tr('部署退出码：{0}', result.exit_status)
-                                    for label, output in [(tr('标准输出'), result.stdout), (tr('标准错误'), result.stderr)]:
-                                        if output: message += '\n' + label + '：\n' + output[-2000:]
-                                    command = ('journalctl -u smooth-caddy.service -n 20 --no-pager'
-                                               if package.platform == 'debian_13'
-                                               else "logread -e caddy | tail -n 20")
-                                    try:
-                                        diagnostics = await asyncio.wait_for(conn.run(command, check=False), 10)
-                                        if diagnostics.stdout: message += tr('\n服务日志：\n') + diagnostics.stdout[-5000:]
-                                    except Exception:
-                                        message += tr('\n无法读取服务日志')
-                                    raise ValueError(message)
-                                statuses[package.node_id]='success'
-                            notify(package.node_id,statuses[package.node_id]);break
+                        progress(deployment_update(identity, stage, 'checking' if uncertain else active))
                     except Stopped:
-                        stopped=True;break
+                        return statuses
+                    submitted = False
+                    try:
+                        async with self.app.ssh.connect(routes[identity], confirm_host) as conn:
+                            if stage == 'upload':
+                                await self._upload(conn, release, package, remote)
+                            elif uncertain:
+                                await _confirm_install(conn, package.platform, release.version)
+                            else:
+                                # A connection failure before this point is safe to retry.
+                                submitted = True
+                                await _install(conn, remote, package.platform)
+                    except Stopped:
+                        return statuses
                     except Exception as error:
-                        if stage=='install' and isinstance(error,(asyncssh.ConnectionLost,asyncssh.DisconnectError,OSError,asyncio.TimeoutError)):
-                            uncertain=True
-                        statuses[package.node_id]='uncertain' if uncertain else 'failed'
-                        notify(package.node_id,statuses[package.node_id])
-                        choice=await decide(DeploymentIssue(package.node_id,package.name,stage,str(error),uncertain))
-                        if choice=='retry':continue
-                        if choice=='skip':statuses[package.node_id]='skipped';notify(package.node_id,'skipped');break
-                        stopped=True;break
-                if stopped:break
-            if stopped:break
+                        if submitted and isinstance(error, (asyncssh.DisconnectError, OSError, asyncio.TimeoutError)):
+                            uncertain = True
+                        statuses[identity] = 'uncertain' if uncertain else 'failed'
+                        progress(deployment_update(identity, stage, statuses[identity]))
+                        choice = await decide(DeploymentIssue(identity, package.name, stage, str(error), uncertain))
+                        if choice == 'retry':
+                            continue
+                        if choice != 'skip':
+                            return statuses
+                        statuses[identity] = 'skipped'
+                    else:
+                        statuses[identity] = 'uploaded' if stage == 'upload' else 'success'
+                    progress(deployment_update(identity, stage, statuses[identity]))
+                    break
         return statuses
 
     async def probe_node(self,config,node,confirm_host):
-        import re
-        from .models import ARCHES
         async with self.app.ssh.connect(ssh_route(config,node.id),confirm_host) as conn:
             result=await asyncio.wait_for(conn.run(
                 "if [ -e /etc/smooth-caddy/current ] || [ -L /etc/smooth-caddy/current ]; then cat /etc/smooth-caddy/current/manifest; else printf '__NOT_INSTALLED__'; fi",check=False),30)
@@ -183,7 +214,7 @@ class Deployment:
                 declared=fields.get('caddy_version','');arch=fields.get('arch','')
                 if not re.fullmatch(r'v\d+\.\d+\.\d+',declared) or arch not in ARCHES:
                     raise ValueError(tr('节点部署信息无效'))
-                directory='/usr/local/lib/smooth-caddy' if node.platform=='debian_13' else '/usr/lib/smooth-caddy'
+                directory = _install_directory(node.platform)
                 binary=f'{directory}/binaries/{declared}/{arch}/caddy'
                 command=f'if [ ! -e {shlex.quote(binary)} ]; then printf __NOT_INSTALLED__; else {shlex.quote(binary)} version; fi'
                 result=await asyncio.wait_for(conn.run(command,check=False),30)
@@ -195,73 +226,95 @@ class Deployment:
                 if arch!=node.arch:installed=None
         return installed
 
-    async def execute(self,batch,version,confirm_host,decide,progress,task_progress,cancel,on_batch=lambda _:None,*,node_ids=None):
-        """Generate if requested, probe, assemble per-node binaries, deploy and clean."""
-        from .task_progress import TaskCancelled
+    async def _probe_nodes(self, config, version, confirm_host, decide, step, progress):
+        include = set()
+        for node in config.nodes:
+            while True:
+                step('probe:' + node.id)
+                try:
+                    installed = await self.probe_node(config, node, confirm_host)
+                    break
+                except Stopped:
+                    raise TaskCancelled(tr('未确认主机身份')) from None
+                except Exception as error:
+                    issue = DeploymentIssue(node.id, node.name, 'probe', str(error))
+                    if await decide(issue) != 'retry':
+                        raise TaskCancelled(tr('已停止版本探测'))
+            if installed != version:
+                include.add(node.id)
+            note = installed or tr('未部署')
+            step('probe:' + node.id, note)
+            progress(node.name + '：' + note + (tr('，需要二进制') if node.id in include else tr('，仅更新配置')))
+        return include
+
+    async def _cleanup_remote(self, config, version, confirm_host):
+        warnings = []
+        for node in config.nodes:
+            remote = _remote_package(node.id, version)
+            try:
+                async with self.app.ssh.connect(ssh_route(config, node.id), confirm_host) as conn:
+                    await conn.run('rm -f ' + shlex.quote(remote), check=True)
+            except Exception as error:
+                warnings.append(node.name + tr('：临时文件清理失败 ') + str(error))
+        return warnings
+
+    async def execute(self, batch, version, confirm_host, decide, progress, task_progress, cancel,
+                      on_batch=lambda _: None, *, node_ids=None):
+        """Prepare the current snapshot, probe nodes, assemble, transfer and clean up."""
         self.app.security.require()
-        if not re.fullmatch(r'v\d+\.\d+\.\d+',version):raise ValueError(tr('版本须为 vX.Y.Z'))
-        if batch is not None: raise ValueError(tr('部署和导出仅支持当前设置'))
-        source_config=self.app.snapshot()
-        config=self.app.batches.select_nodes(source_config,node_ids)
-        nodes=config.nodes
-        if not nodes:raise ValueError(tr('请先添加节点'))
-        batch_plan=self.app.batches.plan(config)
-        plan=batch_plan.tasks.join(deployment_plan(config))
-        def checkpoint():
-            if cancel.is_set():raise TaskCancelled(tr('已停止后续工作'))
-        def step(i,status=''):
-            checkpoint();task_progress(plan.event(i,status,'success' if status else ''))
-        loop=asyncio.get_running_loop()
-        async def deliver(callback,value):callback(value)
-        def report(callback,value):asyncio.run_coroutine_threadsafe(deliver(callback,value),loop).result()
+        if not re.fullmatch(r'v\d+\.\d+\.\d+', version):
+            raise ValueError(tr('版本须为 vX.Y.Z'))
+        if batch is not None:
+            raise ValueError(tr('部署和导出仅支持当前设置'))
+        source_config = self.app.snapshot()
+        config = self.app.batches.select_nodes(source_config, node_ids)
+        batch_plan = self.app.batches.plan(config)
+        plan = batch_plan.tasks.join(deployment_plan(config))
+        loop = asyncio.get_running_loop()
+
+        def step(identity, status=''):
+            if cancel.is_set():
+                raise TaskCancelled(tr('已停止后续工作'))
+            task_progress(plan.event(identity, status, 'success' if status else ''))
+
+        async def deliver(callback, value):
+            callback(value)
+
+        def report(callback, value):
+            asyncio.run_coroutine_threadsafe(deliver(callback, value), loop).result()
+
+        def detail(value):
+            report(progress, value)
+
+        def mapped(event):
+            report(task_progress, plan.map(event))
+
+        def deployment_progress(update):
+            task_progress(plan.event(update.stage + ':' + update.node_id, update.note, update.state))
+            progress(update.note)
+            if cancel.is_set() and update.state != 'success':
+                raise TaskCancelled(tr('已停止后续工作'))
+
         step(plan.ids[0])
-        batch=await asyncio.to_thread(self.app.batches.create,
-              lambda value:report(progress,value),task_progress=lambda update:report(task_progress,plan.map(update)),cancel=cancel,config=config,plan=batch_plan,source_config=source_config)
+        batch = await asyncio.to_thread(self.app.batches.create, detail, task_progress=mapped, cancel=cancel,
+                                        config=config, plan=batch_plan, source_config=source_config)
         try:
             on_batch(batch)
-            return await self._execute_prepared(batch,version,config,nodes,plan,checkpoint,step,report,confirm_host,decide,progress,task_progress,cancel)
+            include = await self._probe_nodes(config, version, confirm_host, decide, step, progress)
+            if cancel.is_set():
+                raise TaskCancelled(tr('已停止后续工作'))
+            packages = await asyncio.to_thread(self.app.releases.assemble, batch, version, include,
+                                               destination='tasks', progress=detail, task_progress=mapped, cancel=cancel)
         finally:
             batch.materials.clear()
 
-    async def _execute_prepared(self,batch,version,config,nodes,plan,checkpoint,step,report,confirm_host,decide,progress,task_progress,cancel):
-        from .task_progress import TaskCancelled
-        include=set()
-        for i,node in enumerate(nodes):
-            while True:
-                step('probe:'+node.id)
-                try:
-                    installed=await self.probe_node(config,node,confirm_host)
-                    if installed!=version:include.add(node.id)
-                    step('probe:'+node.id,installed or tr('未部署'))
-                    progress(node.name+'：'+(installed or tr('未部署'))+(tr('，需要二进制') if node.id in include else tr('，仅更新配置')))
-                    break
-                except Stopped:raise TaskCancelled(tr('未确认主机身份')) from None
-                except Exception as error:
-                    if await decide(DeploymentIssue(node.id,node.name,'probe',str(error)))!='retry':raise TaskCancelled(tr('已停止版本探测'))
-        checkpoint()
-        packages=await asyncio.to_thread(self.app.releases.assemble,batch,version,include,destination='tasks',
-            progress=lambda value:report(progress,value),
-            task_progress=lambda event:report(task_progress,plan.map(event)),cancel=cancel)
-        statuses={n.id:'waiting' for n in nodes}
-        def deployment_progress(update):
-            if cancel.is_set() and update.state=='running':raise Stopped()
-            statuses[update.node_id]='uploaded' if update.stage=='upload' and update.state=='success' else update.state
-            task_progress(plan.event(update.stage+':'+update.node_id,update.note,update.state))
-            progress(update.note)
         try:
-            statuses=await self.run(packages,confirm_host,decide,deployment_progress)
-        except Stopped:
-            pass
+            statuses = await self.run(packages, confirm_host, decide, deployment_progress)
         finally:
             self.app.releases.cleanup(packages)
-        succeeded=all(s=='success' for s in statuses.values())
-        warnings=[]
-        if succeeded:
-            # Remove uploaded archives as well as the local temporary build.
-            for node in nodes:
-                remote=f'/tmp/smooth-caddy-{node.id}-{batch.version}.run'
-                try:
-                    async with self.app.ssh.connect(ssh_route(config,node.id),confirm_host) as conn:
-                        await conn.run('rm -f '+shlex.quote(remote),check=True)
-                except Exception as error:warnings.append(node.name+tr('：临时文件清理失败 ')+str(error))
-        return {'batch':batch,'statuses':statuses,'nodes':nodes,'success':succeeded,'warnings':warnings}
+        succeeded = all(status == 'success' for status in statuses.values())
+        if cancel.is_set() and not succeeded:
+            raise TaskCancelled(tr('已停止后续工作'))
+        warnings = await self._cleanup_remote(config, batch.version, confirm_host) if succeeded else []
+        return {'batch': batch, 'statuses': statuses, 'nodes': config.nodes,
+                'success': succeeded, 'warnings': warnings}

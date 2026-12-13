@@ -24,7 +24,6 @@ def cipher(password, salt):
 class Security:
     def __init__(self, store):
         self.store = store
-        self._password = None
         self._cipher = None
         self._verifier = None
         self._mutex = threading.RLock()
@@ -57,31 +56,32 @@ class Security:
             with self.store.transaction():
                 if self.initialized: raise ValueError(tr('程序口令已设置'))
                 self.store.db.executemany('INSERT INTO secrets VALUES (?,?)', records)
-            self._password, self._cipher, self._verifier = password, protector, verifier
+            self._cipher, self._verifier = protector, verifier
+
+    def _verified_session(self, password):
+        verifier = self._record('passphrase-verifier')
+        if verifier is None:
+            raise ValueError(tr('请先设置程序口令'))
+        protector = cipher(password, self._record('passphrase-salt'))
+        try:
+            if protector.decrypt(verifier) != VERIFIER:
+                raise InvalidToken()
+        except InvalidToken:
+            raise ValueError(tr('程序口令错误')) from None
+        return protector, verifier
 
     def unlock(self, password):
         with self._mutex:
-            if not self.initialized: raise ValueError(tr('请先设置程序口令'))
-            try:
-                protector = cipher(password, self._record('passphrase-salt'))
-                verifier = self._record('passphrase-verifier')
-                if protector.decrypt(verifier) != VERIFIER: raise InvalidToken()
-            except InvalidToken: raise ValueError(tr('程序口令错误')) from None
-            self._password, self._cipher, self._verifier = password, protector, verifier
+            self._cipher, self._verifier = self._verified_session(password)
 
     def verify_password(self, password):
         """Revalidate explicit input without changing the process unlock session."""
         with self._mutex:
-            if not self.initialized: raise ValueError(tr('请先设置程序口令'))
-            try:
-                protector = cipher(password, self._record('passphrase-salt'))
-                if protector.decrypt(self._record('passphrase-verifier')) != VERIFIER:
-                    raise InvalidToken()
-            except InvalidToken:
-                raise ValueError(tr('程序口令错误')) from None
+            self._verified_session(password)
 
     def lock(self):
-        self._password = self._cipher = self._verifier = None
+        with self._mutex:
+            self._cipher = self._verifier = None
 
     def encrypt(self, material):
         with self._mutex:
@@ -121,4 +121,4 @@ class Security:
                 ssh = replacement.encrypt(self.decrypt(self._record('ssh-key')))
                 self.store.db.executemany('UPDATE secrets SET value=? WHERE name=?',
                     [(ssh, 'ssh-key'), (salt, 'passphrase-salt'), (verifier, 'passphrase-verifier')])
-            self._password, self._cipher, self._verifier = password, replacement, verifier
+            self._cipher, self._verifier = replacement, verifier

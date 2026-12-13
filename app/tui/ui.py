@@ -19,7 +19,7 @@ from .labels import label
 from .guide import usage_guide
 from .configuration import edit_configuration
 from .dialogs import Field, Form, SSHGuide, HelpGuide, PasswordDialog, InitializationDialog
-from ..network.models import Listen, Service, service_policy, MODES, PORTS
+from ..network.models import Listen, service_policy
 
 PAGES = {'deployment': tr('部署'), 'sites': tr('站点'), 'nodes': tr('节点'), 'regions': tr('区域'), 'clients': tr('mTLS证书'), 'public_tls': tr('TLS证书'), 'archives': tr('存档'), 'ca': tr('mTLS证书 / CA')}
 

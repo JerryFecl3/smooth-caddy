@@ -1,14 +1,12 @@
 """Serializable configuration values. Invalid drafts are intentionally representable."""
 from ..i18n import tr
 from dataclasses import asdict, dataclass, field
-from ipaddress import ip_address
+from ipaddress import IPv4Address, IPv6Address, ip_address
 from urllib.parse import urlsplit
 import re
 import hashlib
 import json
 
-MODES = ('disabled', 'https')
-PORTS = ('HTTPS', tr('中继 HTTPS'))
 PLATFORMS = ('debian_13', 'openwrt_25_12')
 ARCHES = ('amd64', 'arm64', 'armv7', '386')
 RELAY_SERVER_NAME = 'relay.smooth-caddy.internal'
@@ -139,12 +137,28 @@ def service_policy(site, region):
                    value.mtls if value.mtls is not None else region.mtls)
 
 
+def site_tls_sources(site, regions):
+    for region in regions:
+        service = service_policy(site, region)
+        if service.enabled:
+            yield service.tls_source
+
+
 def public_sites(config):
-    return [site for site in config.sites if any(service_policy(site,r).enabled and service_policy(site,r).tls_source=='public_ca' for r in config.regions)]
+    return [site for site in config.sites if 'public_ca' in site_tls_sources(site, config.regions)]
+
+
+def _port_number(value):
+    if not isinstance(value, str) or not value.isascii() or not value.isdigit():
+        return None
+    digits = value.lstrip('0')
+    if 1 <= len(digits) <= 5 and int(digits) <= 65535:
+        return digits
+    return None
 
 
 def valid_port(value):
-    return isinstance(value, str) and value.isascii() and value.isdigit() and 1 <= int(value) <= 65535
+    return _port_number(value) is not None
 
 
 def canonical_domain(value):
@@ -184,111 +198,163 @@ def validate_uniqueness(config):
         domains.add(domain)
 
 
+def _service_domains(config, add):
+    """Index enabled domains in site order, leaving invalid drafts out of redirects."""
+    domains = {region.id: {} for region in config.regions}
+    for site in config.sites:
+        try:
+            domain = canonical_domain(site.domain)
+        except ValueError as error:
+            add('sites', site, 'domain', str(error))
+            domain = None
+        for rid, service in site.areas.items():
+            if rid not in domains:
+                add('sites', site, 'area:' + rid, tr('区域服务原则无效'))
+            elif service.enabled and domain:
+                domains[rid][domain] = None
+    return domains
+
+
 def configuration_errors(config):
     errors = {}
+
     def add(page, obj, field, message):
-        errors.setdefault((page, obj.id, field), []).append(message)
-    region_ids = {r.id for r in config.regions}
-    for node in config.nodes:
-        try: ssh_addresses(node.ssh_hops)
-        except ValueError as error: add('nodes', node, 'ssh_hops', str(error))
-        if node.platform not in PLATFORMS: add('nodes', node, 'platform', tr('请选择目标平台'))
-        if node.arch not in ARCHES: add('nodes', node, 'arch', tr('请选择 CPU 架构'))
-        if node.upstream_url:
-            try: relay_endpoint(node.upstream_url)
-            except ValueError as error: add('nodes', node, 'upstream_url', str(error))
-        used = []
-        for rid, area in node.areas.items():
-            col = 'area:' + rid
-            if rid not in region_ids:
-                add('nodes', node, col, tr('区域引用不存在')); continue
-            if not area.enabled: continue
-            try:
-                addresses = [ip_address(ip) for ip in binding_addresses(area.ips)]
-            except ValueError as error:
-                add('nodes', node, col, str(error)); addresses = []
-            region = config.find('regions', rid)
-            if len(area.ports) != 3:
-                add('nodes', node, col, tr('端口配置数量无效')); continue
-            if not valid_port(area.ports[0]):add('nodes',node,col,tr('HTTP 跳转端口无效'))
-            for i, port in enumerate(area.ports[1:]):
-                if i==1 and not area.relay_enabled:continue
-                if not valid_port(port): add('nodes', node, col, PORTS[i] + tr(' 端口无效')); continue
-                for address in addresses:
-                    for other, other_port, other_region, other_kind in used:
-                        if int(port) != other_port or address.version != other.version: continue
-                        if address != other and not address.is_unspecified and not other.is_unspecified: continue
-                        endpoint = lambda ip, p: f'[{ip}]:{p}' if ip.version == 6 else f'{ip}:{p}'
-                        message = tr('{0} {1}（{2}）与{3} {4}（{5}）监听冲突，请修改绑定地址或端口',
-                                     other_region.name, PORTS[other_kind], endpoint(other, other_port),
-                                     region.name, PORTS[i], endpoint(address, int(port)))
-                        add('nodes', node, col, message)
-                        if other_region.id != rid: add('nodes', node, 'area:' + other_region.id, message)
-                    used.append((address, int(port), region, i))
+        messages = errors.setdefault((page, obj.id, field), [])
+        if message not in messages:
+            messages.append(message)
+
+    domains = _service_domains(config, add)
     for site in config.sites:
-        try: canonical_domain(site.domain)
-        except ValueError as e: add('sites', site, 'domain', str(e))
         try:
             url = urlsplit(site.source)
-            if url.scheme not in ('http', 'https') or not url.hostname or url.path or url.username is not None or '?' in site.source or '#' in site.source:
+            if (url.scheme not in ('http', 'https') or not url.hostname or url.path
+                    or url.username is not None or '?' in site.source or '#' in site.source
+                    or (url.port is not None and not 1 <= url.port <= 65535)):
                 raise ValueError()
-            if url.port is not None and not 1 <= url.port <= 65535: raise ValueError()
-        except ValueError: add('sites', site, 'source', tr('源头须为 http/https 地址，可带端口，不带路径或凭据'))
-        try: validate_site_paths(site.homepage_redirect,site.allowed_paths)
-        except ValueError as e: add('sites',site,'source',str(e))
-        for rid, mode in site.areas.items():
-            if rid not in region_ids: add('sites', site, 'area:' + rid, tr('区域服务原则无效'))
-    for node in config.nodes:
-        try: http_bindings(config,node)
+        except ValueError:
+            add('sites', site, 'source', tr('源头须为 http/https 地址，可带端口，不带路径或凭据'))
+        try:
+            validate_site_paths(site.homepage_redirect, site.allowed_paths)
         except ValueError as error:
-            for rid,area in node.areas.items():
-                if area.enabled:add('nodes',node,'area:'+rid,str(error))
-        for rid,area in node.areas.items():
-            if not area.enabled or not valid_port(area.ports[0]):continue
-            try:hosts=[ip_address(ip) for ip in binding_addresses(area.ips)]
-            except ValueError:continue
-            for other_id,other in node.areas.items():
-                if not other.enabled or not any(valid_port(p) and int(p)==int(area.ports[0]) for p in other.ports[1:(3 if other.relay_enabled else 2)]):continue
-                try:others=[ip_address(ip) for ip in binding_addresses(other.ips)]
-                except ValueError:continue
-                if any(a.version==b.version and (a==b or a.is_unspecified or b.is_unspecified) for a in hosts for b in others):
-                    for identity in dict.fromkeys((rid,other_id)):
-                        add('nodes',node,'area:'+identity,tr('HTTP 跳转端口与 HTTPS 或中继端口冲突'))
+            add('sites', site, 'source', str(error))
+
+    for node in config.nodes:
+        try:
+            ssh_addresses(node.ssh_hops)
+        except ValueError as error:
+            add('nodes', node, 'ssh_hops', str(error))
+        if node.platform not in PLATFORMS:
+            add('nodes', node, 'platform', tr('请选择目标平台'))
+        if node.arch not in ARCHES:
+            add('nodes', node, 'arch', tr('请选择 CPU 架构'))
+        if node.upstream_url:
+            try:
+                relay_endpoint(node.upstream_url)
+            except ValueError as error:
+                add('nodes', node, 'upstream_url', str(error))
+        for rid in node.areas.keys() - domains.keys():
+            add('nodes', node, 'area:' + rid, tr('区域引用不存在'))
+
+        _node_listeners(config.regions, node, domains, add)
     return errors
+
+
+def _protocol_label(kind):
+    return tr('中继 HTTPS') if kind == 'relay' else kind.upper()
+
+
+@dataclass(frozen=True)
+class _Listener:
+    region: Region
+    ip: IPv4Address | IPv6Address
+    kind: str
+    target: str | None
+
+    def endpoint(self, port):
+        return f'[{self.ip}]:{port}' if self.ip.version == 6 else f'{self.ip}:{port}'
+
+    def conflict(self, other, port, domains):
+        """Only called for the same node, address family and numeric port."""
+        if self.ip != other.ip and not (self.ip.is_unspecified or other.ip.is_unspecified):
+            return None
+        if self.kind == other.kind == 'http':
+            if self.target == other.target or not self.target or not other.target:
+                return None
+            for domain in domains[self.region.id]:
+                if domain in domains[other.region.id]:
+                    return tr('HTTP 跳转目标不唯一：') + domain
+            return None
+        if 'http' in (self.kind, other.kind):
+            return tr('HTTP 跳转端口与 HTTPS 或中继端口冲突')
+        return tr('{0} {1}（{2}）与{3} {4}（{5}）监听冲突，请修改绑定地址或端口',
+                  self.region.name, _protocol_label(self.kind), self.endpoint(port),
+                  other.region.name, _protocol_label(other.kind), other.endpoint(port))
+
+
+def _node_listeners(regions, node, domains, add):
+    def report(rid, message):
+        add('nodes', node, 'area:' + rid, message)
+
+    sockets = {}
+    redirects = {}
+    for region in regions:
+        rid = region.id
+        area = node.areas.get(rid)
+        if not area or not area.enabled:
+            continue
+        try:
+            addresses = [ip_address(ip) for ip in binding_addresses(area.ips)]
+        except ValueError as error:
+            report(rid, str(error))
+            addresses = []
+        if len(area.ports) != 3:
+            report(rid, tr('端口配置数量无效'))
+            continue
+        ports = {'http': _port_number(area.ports[0]), 'https': _port_number(area.ports[1])}
+        if area.relay_enabled:
+            ports['relay'] = _port_number(area.ports[2])
+        for kind, port in ports.items():
+            if port is None:
+                report(rid, tr('HTTP 跳转端口无效') if kind == 'http' else _protocol_label(kind) + tr(' 端口无效'))
+                continue
+            for ip in addresses:
+                key = (port, ip.version)
+                listeners = sockets.setdefault(key, [])
+                current = _Listener(region, ip, kind, ports['https'])
+                for previous in listeners:
+                    message = previous.conflict(current, port, domains)
+                    if message:
+                        report(rid, message)
+                        if previous.region.id != rid:
+                            report(previous.region.id, message)
+                listeners.append(current)
+                # Only HTTP entries determine the order of generated http-N servers.
+                if kind == 'http':
+                    redirects.setdefault(key, []).append(current)
+    return redirects
 
 
 def http_bindings(config, node):
     """Merge overlapping listeners per family, keeping per-address redirect routes."""
-    entries=[]
-    for region in config.regions:
-        area=node.areas.get(region.id,Listen())
-        if not area.enabled:continue
-        try: hosts=binding_addresses(area.ips)
-        except ValueError:continue  # The area validator reports malformed drafts.
-        routes={canonical_domain(site.domain):area.ports[1] for site in config.sites if service_policy(site,region).enabled}
-        entries.extend((ip_address(host),routes,area.ports[0]) for host in hosts)
-    groups=[]
-    for http_port,family in dict.fromkeys((p,ip.version) for ip,_,p in entries):
-        members=[(ip,routes) for ip,routes,p in entries if ip.version==family and p==http_port]
-        wildcard=next((ip for ip,_ in members if ip.is_unspecified),None)
-        hosts=[wildcard] if wildcard else list(dict.fromkeys(ip for ip,_ in members))
-        for host in hosts:
-            routes={}
-            for ip,targets in members:
-                if not host.is_unspecified and ip!=host:continue
-                for domain,port in targets.items():
-                    key=(str(ip),domain)
-                    # A wildcard overlaps each concrete address; distinct concrete IPs do not.
-                    for (other,name),target in routes.items():
-                        if name==domain and (ip.is_unspecified or ip_address(other).is_unspecified or other==str(ip)) and (int(target) if valid_port(target) else target)!=(int(port) if valid_port(port) else port):
-                            raise ValueError(tr('HTTP 跳转目标不唯一：')+domain)
-                    routes[key]=port
-            groups.append((str(host),http_port,routes))
+    def reject(page, obj, field, message):
+        raise ValueError(message)
+
+    domains = _service_domains(config, reject)
+    redirects = _node_listeners(config.regions, node, domains, reject)
+    groups = []
+    for (port, _), listeners in redirects.items():
+        wildcard = next((item.ip for item in listeners if item.ip.is_unspecified), None)
+        hosts = {}
+        for item in listeners:
+            routes = hosts.setdefault(wildcard or item.ip, {})
+            for domain in domains[item.region.id]:
+                routes[str(item.ip), domain] = item.target
+        groups.extend((str(ip), port, routes) for ip, routes in hosts.items())
     return groups
 
 
 def binding_addresses(values, *, allow_empty=False):
-    result = []
+    result = {}
     for line, value in enumerate(values, 1):
         value = value.strip()
         if not value: continue
@@ -300,10 +366,9 @@ def binding_addresses(values, *, allow_empty=False):
             if address.is_multicast: raise ValueError()
         except ValueError:
             raise ValueError(tr('第 {0} 行不是有效的绑定 IP 地址', line)) from None
-        canonical = str(address)
-        if canonical not in result: result.append(canonical)
+        result[str(address)] = None
     if not result and not allow_empty: raise ValueError(tr('启用区域时至少填写一个绑定地址'))
-    return result
+    return list(result)
 
 
 def ssh_ip(value):

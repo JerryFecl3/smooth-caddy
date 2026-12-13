@@ -4,7 +4,8 @@ import json
 import tempfile
 import unittest
 from app.network.application import Application
-from app.network.models import Region, Node, Site, Listen, Service, Configuration, service_policy, configuration_errors
+from app.network.models import (Region, Node, Site, Listen, Service, Configuration,
+                                service_policy, configuration_errors, http_bindings)
 from app.network.generator import generate
 from app.network.archives import encode, decode
 from tests.legacy_batches import legacy_configuration
@@ -112,11 +113,82 @@ class HTTPSPolicyTests(unittest.TestCase):
         value.pop('revision');document['configuration']=value
         self.assertEqual([a.ports[0] for a in decode(document).nodes[0].areas.values()],['8080','8080'])
 
+    def test_settings_formats_one_and_three_preserve_defaults_and_input(self):
+        cfg = self.config()
+        cfg.sites[0].verify_origin_https = True
+        for version in (1, 3):
+            with self.subTest(version=version):
+                document = encode(cfg, 'Old')
+                document['format'] = version
+                if version == 1:
+                    value = legacy_configuration(cfg)
+                    value.pop('revision')
+                    for area in value['nodes'][0]['areas'].values():
+                        area['overrides'] = [None, '9443', None]
+                    document['configuration'] = value
+                else:
+                    value = document['configuration']
+                    value['verify_origin_https'] = True
+                    for key in ('verify_origin_https', 'homepage_redirect', 'allowed_paths'):
+                        value['sites'][0].pop(key)
+                    for area in value['nodes'][0]['areas'].values():
+                        area.pop('relay_enabled')
+                before = deepcopy(document)
+                restored = decode(document)
+                self.assertEqual(document, before)
+                self.assertTrue(restored.sites[0].verify_origin_https)
+                for area in restored.nodes[0].areas.values():
+                    self.assertTrue(area.relay_enabled)
+                    self.assertEqual(area.ports, ['80', '9443' if version == 1 else '443', '8443'])
+
     def test_distinct_http_ports_allow_distinct_https_targets_on_same_ip(self):
-        from app.network.models import http_bindings
         cfg=self.config();node=cfg.nodes[0]
         node.areas[cfg.regions[1].id]=Listen(True,['127.0.0.1'],['81','9443','9444'],relay_enabled=True)
         self.assertFalse(configuration_errors(cfg))
         groups=http_bindings(cfg,node)
         self.assertEqual([port for _,port,_ in groups],['80','81'])
         self.assertEqual([next(iter(routes.values())) for _,_,routes in groups],['443','9443'])
+
+    def test_numeric_http_port_and_only_conflicting_regions_are_marked(self):
+        cfg = self.config()
+        node = cfg.nodes[0]
+        first, second = cfg.regions
+        cfg.regions.append(Region('extra', 'Other'))
+        node.areas['extra'] = Listen(True, ['::'])
+        node.areas[second.id] = Listen(True, ['0.0.0.0'], ['080', '9443', '8443'])
+        errors = configuration_errors(cfg)
+        self.assertEqual(set(errors), {('nodes', node.id, 'area:' + r.id) for r in (first, second)})
+        with self.assertRaisesRegex(ValueError, 'HTTP 跳转目标不唯一'):
+            http_bindings(cfg, node)
+        cfg.sites[0].areas[second.id].enabled = False
+        self.assertEqual(configuration_errors(cfg), {})
+        self.assertEqual(http_bindings(cfg, node), [
+            ('0.0.0.0', '80', {('127.0.0.1', 'example.test'): '443'}),
+            ('::', '80', {}),
+        ])
+
+    def test_invalid_site_does_not_block_unrelated_node_edits(self):
+        cfg = self.config()
+        site = cfg.sites[0]
+        site.domain = ''
+        self.assertEqual(set(configuration_errors(cfg)), {('sites', site.id, 'domain')})
+
+    def test_relay_port_does_not_reorder_http_servers(self):
+        cfg = self.config()
+        node = cfg.nodes[0]
+        first, second = cfg.regions
+        node.areas[first.id].ports[2] = '81'
+        node.areas[second.id] = Listen(True, ['::1'], ['81', '443', '8443'])
+        cfg.regions.append(Region('extra', 'Other'))
+        node.areas['extra'] = Listen(True, ['127.0.0.2'], ['81', '443', '8443'])
+        self.assertEqual([host for host, _, _ in http_bindings(cfg, node)],
+                         ['127.0.0.1', '::1', '127.0.0.2'])
+
+    def test_malformed_port_drafts_are_reported_without_crashing(self):
+        cfg = self.config()
+        node = cfg.nodes[0]
+        rid = cfg.regions[0].id
+        for ports in ([], ['80'], ['9' * 5000, '443', '8443']):
+            with self.subTest(length=len(ports)):
+                node.areas[rid].ports = ports
+                self.assertEqual(set(configuration_errors(cfg)), {('nodes', node.id, 'area:' + rid)})

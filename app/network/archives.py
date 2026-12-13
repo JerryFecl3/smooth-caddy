@@ -5,7 +5,8 @@ import json
 from pathlib import Path
 from uuid import uuid4
 from ..i18n import tr
-from .models import Configuration, validate_uniqueness
+from .models import validate_uniqueness
+from .migrations import SETTINGS_DECODERS
 from .files import publish
 
 FORMAT = 5
@@ -19,57 +20,98 @@ def encode(config, name):
             'configuration': value}
 
 
+def _item_fields(version):
+    fields = {
+        'regions': {'id', 'name', 'ports'} if version == 1 else {'id', 'name', 'tls_source', 'mtls'},
+        'nodes': {'id', 'name', 'upstream_url', 'areas', 'platform', 'arch', 'ssh_hops'},
+        'sites': {'id', 'name', 'domain', 'source', 'areas'},
+    }
+    if version == 1:
+        fields['sites'].add('tls_source')
+    if version == 2:
+        fields['nodes'].add('http_port')
+    if version >= 4:
+        fields['sites'].add('verify_origin_https')
+    if version >= 5:
+        fields['sites'].update(('homepage_redirect', 'allowed_paths'))
+    return fields
+
+
+def _validate_ports(ports, count=3, *, nullable=False):
+    if not isinstance(ports, list) or len(ports) != count:
+        raise ValueError()
+    if any(not isinstance(port, str) and not (nullable and port is None) for port in ports):
+        raise ValueError()
+
+
+def _validate_areas(group, areas, version):
+    if not isinstance(areas, dict):
+        raise ValueError()
+    if group == 'sites':
+        for area in areas.values():
+            if version == 1:
+                if area not in ('disabled', 'http', 'https', 'https_mtls'):
+                    raise ValueError()
+            elif not isinstance(area, dict) or set(area) != {'enabled', 'tls_source', 'mtls'}:
+                raise ValueError()
+        return
+
+    port_key = 'overrides' if version == 1 else 'ports'
+    fields = {'enabled', 'ips', port_key}
+    if version >= 5:
+        fields.add('relay_enabled')
+    for area in areas.values():
+        if not isinstance(area, dict) or set(area) != fields or type(area['enabled']) is not bool:
+            raise ValueError()
+        _validate_ports(area[port_key], 2 if version == 2 else 3, nullable=version == 1)
+
+
+def _validate_settings(value, version):
+    shapes = _item_fields(version)
+    required = set(shapes)
+    if version < 4:
+        required.add('verify_origin_https')
+    if not isinstance(value, dict) or set(value) != required:
+        raise ValueError()
+    structured = {'ports', 'areas', 'ssh_hops', 'mtls', 'verify_origin_https', 'allowed_paths'}
+    for group, keys in shapes.items():
+        if not isinstance(value[group], list):
+            raise ValueError()
+        for item in value[group]:
+            if not isinstance(item, dict) or set(item) != keys:
+                raise ValueError()
+            if any(not isinstance(item[key], str) for key in keys - structured):
+                raise ValueError()
+            if group != 'regions':
+                _validate_areas(group, item['areas'], version)
+            elif version == 1:
+                _validate_ports(item['ports'])
+
+
 def decode(document):
     """Validate structure, not deployment readiness. Never accept credential fields."""
     try:
-        if set(document) != {'format', 'name', 'created_at', 'configuration'}: raise ValueError()
-        if type(document['format']) is not int or document['format'] not in (1, 2, 3, 4, FORMAT): raise ValueError()
-        if not isinstance(document['name'], str) or not document['name'].strip(): raise ValueError()
-        if not isinstance(document['created_at'], str): raise ValueError()
+        if set(document) != {'format', 'name', 'created_at', 'configuration'}:
+            raise ValueError()
+        version = document['format']
+        if type(version) is not int or version not in SETTINGS_DECODERS:
+            raise ValueError()
+        if not isinstance(document['name'], str) or not document['name'].strip():
+            raise ValueError()
+        if not isinstance(document['created_at'], str):
+            raise ValueError()
         datetime.fromisoformat(document['created_at'])
-        value = deepcopy(document['configuration'])
-        if set(value) != ({'regions', 'nodes', 'sites'} | ({'verify_origin_https'} if document['format']<4 else set())): raise ValueError()
-        old=document['format']==1
-        shapes = {'regions': {'id','name','ports'} if old else {'id','name','tls_source','mtls'},
-                  'nodes': {'id','name','upstream_url','areas','platform','arch','ssh_hops'} | ({'http_port'} if document['format']==2 else set()),
-                  'sites': {'id','name','domain','source','areas'} | ({'tls_source'} if old else set()) | ({'verify_origin_https'} if document['format']>=4 else set()) | ({'homepage_redirect','allowed_paths'} if document['format']>=5 else set())}
-        for group, keys in shapes.items():
-            if not isinstance(value[group], list): raise ValueError()
-            for item in value[group]:
-                if not isinstance(item, dict) or set(item) != keys: raise ValueError()
-                for key in keys - {'ports','areas','ssh_hops','mtls','verify_origin_https','allowed_paths'}:
-                    if not isinstance(item[key], str): raise ValueError()
-                if group == 'regions' and old:
-                    if not isinstance(item['ports'], list) or len(item['ports']) != 3 or any(not isinstance(p,str) for p in item['ports']): raise ValueError()
-                if group != 'regions':
-                    if not isinstance(item['areas'], dict): raise ValueError()
-                    for area in item['areas'].values():
-                        if group=='nodes':
-                            port_key='overrides' if old else 'ports'
-                            if not isinstance(area,dict) or set(area) != ({'enabled','ips',port_key} | ({'relay_enabled'} if document['format']>=5 else set())) or type(area['enabled']) is not bool:raise ValueError()
-                            if not isinstance(area[port_key],list) or len(area[port_key])!=(2 if document['format']==2 else 3) or any(not isinstance(p,str) and not (old and p is None) for p in area[port_key]):raise ValueError()
-                        elif old:
-                            if area not in ('disabled','http','https','https_mtls'):raise ValueError()
-                        elif not isinstance(area,dict) or set(area)!={'enabled','tls_source','mtls'}:raise ValueError()
-        value['revision'] = 0
-        if old:
-            from .migrations import configuration_v7
-            config=configuration_v7(value)
-        elif document['format']==2:
-            from .migrations import configuration_v8
-            config=configuration_v8(value)
-        elif document['format']==3:
-            from .migrations import configuration_v9
-            config=configuration_v9(value)
-        elif document['format']==4:
-            from .migrations import configuration_v10
-            config=configuration_v10(value)
-        else:config = Configuration.from_dict(value)
+        value = document['configuration']
+        _validate_settings(value, version)
+        payload = deepcopy(value)
+        payload['revision'] = 0
+        config = SETTINGS_DECODERS[version](payload)
         validate_uniqueness(config)
         regions = {r.id for r in config.regions}
-        if any(set(obj.areas)-regions for obj in config.nodes+config.sites): raise ValueError()
+        if any(set(obj.areas) - regions for obj in config.nodes + config.sites):
+            raise ValueError()
         return config
-    except (ValueError, KeyError, TypeError, AttributeError, OverflowError) as error:
+    except (ValueError, KeyError, TypeError, AttributeError, OverflowError, RecursionError) as error:
         raise ValueError(tr('设置文件格式无效或版本不受支持')) from error
 
 

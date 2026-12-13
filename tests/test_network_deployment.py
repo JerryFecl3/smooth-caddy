@@ -57,6 +57,12 @@ class DeploymentTests(unittest.IsolatedAsyncioTestCase):
             finally:app.close()
 
     async def test_uncertain_install_queries_without_reinstalling(self):
+        await self._check_uncertain_install(missing_status=False)
+
+    async def test_missing_exit_status_queries_without_reinstalling(self):
+        await self._check_uncertain_install(missing_status=True)
+
+    async def _check_uncertain_install(self, missing_status):
         with tempfile.TemporaryDirectory() as directory, closing(Application(directory)) as app:
             app.security.setup('secret')
             identity=app.create('nodes','node')
@@ -68,7 +74,10 @@ class DeploymentTests(unittest.IsolatedAsyncioTestCase):
                 async def run(self,command,**kwargs):
                     commands.append(command)
                     if command.startswith('sha256sum'):return SimpleNamespace(stdout='digest file')
-                    if command.startswith('sh '):raise OSError('connection lost')
+                    if command.startswith('sh '):
+                        if missing_status:
+                            return SimpleNamespace(exit_status=None, stdout='', stderr='')
+                        raise OSError('connection lost')
                     return SimpleNamespace(exit_status=0,stdout='selected=20261008-120000\nstate=running\n')
             @asynccontextmanager
             async def connect(*args):yield Connection()
@@ -81,3 +90,40 @@ class DeploymentTests(unittest.IsolatedAsyncioTestCase):
             self.assertEqual(statuses[identity],'success')
             self.assertEqual(sum(c.startswith('sh ') for c in commands),1)
             self.assertEqual(sum(c.endswith(' status') for c in commands),1)
+
+    async def test_connect_failure_can_retry_but_submitted_install_only_rechecks_exact_version(self):
+        with tempfile.TemporaryDirectory() as directory, closing(Application(directory)) as app:
+            app.security.setup('secret')
+            identity = app.create('nodes', 'node')
+            cfg = app.snapshot()
+            cfg.nodes[0].ssh_hops = [['127.0.0.1']]
+            package = Package(identity, 'node', 'debian_13', 'amd64', 'node.run', 1, 'digest')
+            release = PackageSet('20261008-120000', 'v2.11.7', 'tasks/attempt', [package], cfg.to_dict())
+            attempts, commands, issues = [], [], []
+
+            class Connection:
+                async def run(self, command, **kwargs):
+                    commands.append(command)
+                    if command.startswith('sha256sum'):
+                        return SimpleNamespace(stdout='digest file')
+                    if command.startswith('sh '):
+                        raise OSError('lost after submission')
+                    return SimpleNamespace(exit_status=0, stdout=f'selected={release.version}-other\nstate=running\n')
+
+            @asynccontextmanager
+            async def connect(*args):
+                attempts.append(1)
+                if len(attempts) == 2:
+                    raise OSError('offline before submission')
+                yield Connection()
+
+            async def decide(issue):
+                issues.append(issue.uncertain)
+                return 'retry' if len(issues) < 3 else 'stop'
+
+            with patch.object(app.releases, 'check_packages'), patch.object(app.ssh, 'connect', connect), patch('asyncssh.scp'):
+                statuses = await app.deployment.run(release, None, decide, lambda _: None)
+            self.assertEqual(issues, [False, True, True])
+            self.assertEqual(statuses[identity], 'uncertain')
+            self.assertEqual(sum(c.startswith('sh ') for c in commands), 1)
+            self.assertEqual(sum(c.endswith(' status') for c in commands), 1)

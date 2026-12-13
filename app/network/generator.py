@@ -3,7 +3,8 @@ from ..i18n import tr
 import json
 from ipaddress import ip_address
 from urllib.parse import urlsplit
-from .models import Listen, canonical_domain, configuration_errors, relay_endpoint, RELAY_SERVER_NAME, binding_addresses, service_policy, http_bindings
+from .models import (RELAY_SERVER_NAME, binding_addresses, canonical_domain, configuration_errors,
+                     http_bindings, relay_endpoint, service_policy, site_tls_sources)
 
 
 def address(host, port): return f'[{host}]:{port}' if ':' in host else f'{host}:{port}'
@@ -20,9 +21,10 @@ def generate(config, certificates, version, public_materials=None):
         files[name+'.pem'] = material.certificate + certificates.public(role)
         files[name+'.leaf.pem'] = material.certificate
         files[name+'.key'] = material.private_key
+    domains = {site.id: canonical_domain(site.domain) for site in config.sites}
     for site in config.sites:
-        domain = canonical_domain(site.domain)
-        sources={service_policy(site,r).tls_source for r in config.regions if service_policy(site,r).enabled}
+        domain = domains[site.id]
+        sources = set(site_tls_sources(site, config.regions))
         for source in sources:
             name='site-'+site.id+'-'+source
             if source=='public_ca':
@@ -38,7 +40,8 @@ def generate(config, certificates, version, public_materials=None):
                 add_material(shared, identity, certificates.leaf('relay', 'relay-'+node.id, dns=RELAY_SERVER_NAME, ips=[ip for ip in binding_addresses(area.ips) if not ip_address(ip).is_unspecified]), 'relay')
         if node.upstream_url:
             add_material(shared,'node-'+node.id,certificates.leaf('relay','node-'+node.id,client=True),'relay')
-    for i, cert in enumerate(certificates.enabled_certificates()): shared[f'client-{i}.pem'] = cert
+    clients = {f'client-{i}.pem': cert for i, cert in enumerate(certificates.enabled_certificates())}
+    shared.update(clients)
     result = {}
     for node in config.nodes:
         # Only distribute this node's private identities and explicit public trust material.
@@ -75,18 +78,22 @@ def generate(config, certificates, version, public_materials=None):
             return {'handler':'reverse_proxy','upstreams':[{'dial':dial}],'transport':transport,
                     'headers':{'request':{'set':{'Host':['{http.request.hostport}']}}}}
         for region in config.regions:
-            area=node.areas.get(region.id,Listen())
-            if not area.enabled: continue
-            ports=area.ports[1:]
+            area = node.areas.get(region.id)
+            if not area or not area.enabled:
+                continue
+            hosts = binding_addresses(area.ips)
+
             def server(kind, port, routes, policies=None, strict=True):
-                entry={'listen':[f'tcp{ip_address(ip).version}/'+address(ip,port) for ip in binding_addresses(area.ips)],'routes':routes+[route(None,deny())],
+                port = port.lstrip('0')
+                listeners = [f'tcp{ip_address(ip).version}/' + address(ip, port) for ip in hosts]
+                entry={'listen':listeners,'routes':routes+[route(None,deny())],
                        'automatic_https':{'disable':True},'protocols':['h1','h2'],'strict_sni_host':strict}
                 if policies is not None: entry['tls_connection_policies']=policies
                 servers[region.id+'-'+kind]=entry
                 return entry
-            http=[];https=[];policies=[]
+            https=[];policies=[]
             for site in config.sites:
-                service=service_policy(site,region);domain=canonical_domain(site.domain)
+                service=service_policy(site,region);domain=domains[site.id]
                 if service.enabled:
                     if site.homepage_redirect:
                         redirect=route(domain,{'handler':'static_response','status_code':302,
@@ -104,17 +111,17 @@ def generate(config, certificates, version, public_materials=None):
                         https.append(route(domain,{'handler':'static_response','status_code':404}))
                     policy=certificate('site-'+site.id+'-'+service.tls_source);policy['match']={'sni':[domain]}
                     if service.mtls:
-                        policy['client_authentication']=auth('client-ca.pem',[n for n in shared if n.startswith('client-') and n!='client-ca.pem'])
+                        policy['client_authentication']=auth('client-ca.pem',clients)
                     policies.append(policy)
             if policies:
-                entry = server('https',ports[0],https,policies)
+                entry = server('https',area.ports[1],https,policies)
                 # Detect plaintext before TLS; relay listeners must remain TLS-only.
                 entry['listener_wrappers'] = [{'wrapper':'http_redirect'}, {'wrapper':'tls'}]
             if area.relay_enabled:
                 identity=f'relay-{node.id}-{region.id}'
                 policy=certificate(identity)
                 policy['client_authentication']={'mode':'require_and_verify','ca':pool('relay-ca.pem')}
-                relay=server('relay',ports[1],[route(canonical_domain(s.domain),proxy(s)) for s in config.sites],[policy],strict=False)
+                relay=server('relay',area.ports[2],[route(domains[s.id],proxy(s)) for s in config.sites],[policy],strict=False)
                 # Authenticated relay peers may forward original request headers. Their TCP
                 # addresses can differ from listener addresses due to network routing/NAT.
                 relay['trusted_proxies']={'source':'static','ranges':['0.0.0.0/0','::/0']}

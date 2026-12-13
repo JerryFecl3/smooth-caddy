@@ -67,6 +67,31 @@ class CombinedDeploymentTests(unittest.IsolatedAsyncioTestCase):
         self.assertNotIn('probe:'+before.nodes[0].id,events[0].task_ids)
         with self.assertRaises(ValueError):self.app.batches.export('v2.11.7','export',node_ids=('missing',))
 
+    async def test_cancel_during_install_disconnect_preserves_pending_result(self):
+        from app.network.task_progress import TaskCancelled
+        cancel = threading.Event()
+        events = []
+        decide = AsyncMock()
+        async def disconnect(*args, **kwargs):
+            cancel.set()
+            raise OSError('lost after submission')
+
+        command = AsyncMock(side_effect=disconnect)
+        @asynccontextmanager
+        async def connect(*args):
+            yield SimpleNamespace(run=command)
+
+        with (patch.object(self.app.deployment, 'probe_node', new=AsyncMock(return_value='v2.11.7')),
+              patch.object(self.app.deployment, '_upload', new=AsyncMock()),
+              patch.object(self.app.ssh, 'connect', connect)):
+            with self.assertRaises(TaskCancelled):
+                await self.app.deployment.execute(None, 'v2.11.7', AsyncMock(), decide,
+                                                  lambda _: None, events.append, cancel)
+        decide.assert_not_awaited()
+        command.assert_awaited_once()
+        self.assertEqual(events[-1].status, deployment_update('', 'install', 'uncertain').note)
+        self.assertFalse(list((Path(self.tmp.name)/'.tmp'/'tasks').rglob('*.run')))
+
     async def test_failed_deploy_cleans_temporary_packages(self):
         async def run(packages,*args):return {p.node_id:'failed' for p in packages.packages}
         with patch.object(self.app.deployment,'probe_node',new=AsyncMock(return_value='v2.11.7')),patch.object(self.app.deployment,'run',side_effect=run),patch.object(self.app.releases.cache,'ensure',side_effect=AssertionError('no download')):
@@ -78,6 +103,21 @@ class CombinedDeploymentTests(unittest.IsolatedAsyncioTestCase):
         with patch.object(self.app.deployment,'probe_node',new=AsyncMock(side_effect=OSError('offline'))),patch.object(self.app.releases,'assemble') as assemble:
             with self.assertRaises(TaskCancelled):
                 await self.app.deployment.execute(None,'v2.11.7',AsyncMock(),AsyncMock(return_value='stop'),lambda _:None,lambda _:None,threading.Event())
+            assemble.assert_not_called()
+
+    async def test_cancel_after_probe_does_not_prompt_for_retry(self):
+        from app.network.task_progress import TaskCancelled
+        cancel = threading.Event()
+        decide = AsyncMock(return_value='stop')
+
+        async def probe(*args):
+            cancel.set()
+            return 'v2.11.7'
+
+        with patch.object(self.app.deployment, 'probe_node', probe), patch.object(self.app.releases, 'assemble') as assemble:
+            with self.assertRaises(TaskCancelled):
+                await self.app.deployment.execute(None, 'v2.11.7', AsyncMock(), decide, lambda _: None, lambda _: None, cancel)
+            decide.assert_not_awaited()
             assemble.assert_not_called()
 
     async def test_package_export_is_complete_untracked_and_uses_saved_materials(self):

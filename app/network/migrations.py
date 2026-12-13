@@ -146,13 +146,42 @@ def configuration_v10(value):
     return Configuration.from_dict(value)
 
 
+# Each persisted format has its own numbering. The decoders all return the
+# current Configuration, with no writes to the input document or database.
+DATABASE_DECODERS = {
+    2: legacy_configuration,
+    3: configuration_v3,
+    4: configuration_v4,
+    5: configuration_v5,
+    6: configuration_v7,
+    7: configuration_v7,
+    8: configuration_v8,
+    9: configuration_v9,
+    10: configuration_v10,
+}
+LEGACY_BATCH_DECODERS = {
+    1: legacy_configuration,
+    2: configuration_v3,
+    3: configuration_v4,
+    4: configuration_v5,
+    5: configuration_v7,
+}
+SETTINGS_DECODERS = {
+    1: configuration_v7,
+    2: configuration_v8,
+    3: configuration_v9,
+    4: configuration_v10,
+    5: Configuration.from_dict,
+}
+
+
 def migrate_database(db, path, version):
     """Caller holds BEGIN IMMEDIATE; back up committed state before any writes."""
     row = db.execute('SELECT revision, payload FROM configuration WHERE id=1').fetchone()
     if row is None:
         raise ValueError(tr('旧数据库缺少配置记录'))
     revision, payload = row
-    config = {2: legacy_configuration, 3: configuration_v3, 4: configuration_v4, 5: configuration_v5, 6: configuration_v7, 7: configuration_v7, 8: configuration_v8, 9: configuration_v9, 10: configuration_v10}[version](json.loads(payload))
+    config = DATABASE_DECODERS[version](json.loads(payload))
     if config.revision != revision:
         raise ValueError(tr('旧数据库配置修订号不一致'))
     directory = Path(path).parent / 'backups'

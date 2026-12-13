@@ -6,7 +6,7 @@ from pathlib import Path
 import os
 import sqlite3
 from .models import Configuration
-from .migrations import DATABASE_VERSION, migrate_database
+from .migrations import DATABASE_DECODERS, DATABASE_VERSION, migrate_database
 
 APPLICATION_ID = 0x434C4E31
 
@@ -34,7 +34,7 @@ class Store:
             with self.transaction():
                 version = self.db.execute('PRAGMA user_version').fetchone()[0]
                 if identity == APPLICATION_ID:
-                    if version in (2, 3, 4, 5, 6, 7, 8, 9, 10):
+                    if version in DATABASE_DECODERS:
                         migrate_database(self.db, self.path, version)
                     elif version > DATABASE_VERSION:
                         raise ValueError(tr('数据库版本较新，请升级程序；不会写入'))

@@ -15,21 +15,18 @@ import os
 import re
 import shutil
 import tarfile
-import tempfile
-import time
 from .generator import generate
 from .files import atomic, publish
 from .downloads import fetch
 from .task_progress import TaskCancelled
 from .plans import generation_plan, assembly_plan
 from .models import ARCHES
+from .migrations import LEGACY_BATCH_DECODERS
 
 HERE = Path(__file__).parent / 'templates'
 
 
 def sha(data): return hashlib.sha256(data).hexdigest()
-
-
 
 
 class BinaryCache:
@@ -209,28 +206,14 @@ class Releases:
         atomic(self.root/'index.json',json.dumps({'format':3,'releases':[asdict(b) for b in batches]},ensure_ascii=False,indent=2).encode())
 
     def load_configuration(self,batch):
-        from .models import Configuration
         directory=self.directory(batch)
         payload=(directory/'metadata.json').read_bytes()
         if sha(payload)!=batch.metadata_sha256:raise ValueError(tr('配置批次 metadata 校验失败'))
         metadata=json.loads(payload)
-        if type(metadata['format']) is not int or metadata['format'] not in (1,2,3,4,5) or metadata['version']!=batch.version:raise ValueError(tr('配置批次格式无效'))
-        if metadata['format'] == 1:
-            from .migrations import legacy_configuration
-            config = legacy_configuration(metadata['configuration'])
-        elif metadata['format'] == 2:
-            from .migrations import configuration_v3
-            config = configuration_v3(metadata['configuration'])
-        elif metadata['format'] == 3:
-            from .migrations import configuration_v4
-            config = configuration_v4(metadata['configuration'])
-        elif metadata['format'] == 4:
-            from .migrations import configuration_v5
-            config = configuration_v5(metadata['configuration'])
-        else:
-            from .migrations import configuration_v7
-            config = configuration_v7(metadata['configuration'])
-        return config
+        version = metadata['format']
+        if type(version) is not int or version not in LEGACY_BATCH_DECODERS or metadata['version'] != batch.version:
+            raise ValueError(tr('配置批次格式无效'))
+        return LEGACY_BATCH_DECODERS[version](metadata['configuration'])
 
     def load(self,batch):
         if isinstance(batch, Prepared): return deepcopy(batch.configuration), batch.materials
@@ -279,7 +262,7 @@ class Releases:
         config,materials=self.load(batch)
         included={n.id for n in config.nodes} if include_binary is None else set(include_binary)
         if not included.issubset({n.id for n in config.nodes}):raise ValueError(tr('节点集合无效'))
-        plan=assembly_plan(config);steps=plan.steps
+        plan = assembly_plan(config)
         def checkpoint():
             if cancel is not None and cancel.is_set():raise TaskCancelled(tr('已停止打包'))
         def report(value):checkpoint();progress(value)

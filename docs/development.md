@@ -39,7 +39,7 @@ py -3 -m venv .venv
 .venv/bin/python -m unittest discover -s tests
 ```
 
-可用 `CADDY_TEST_BINARY=/path/to/caddy .venv/bin/python -m unittest discover -s tests -p test_relay.py` 运行本机真实 Caddy 中继集成测试（已验证 Caddy 2.11.7）；未设置该变量时跳过真实进程测试。
+可用 `CADDY_TEST_BINARY=/path/to/caddy .venv/bin/python -m unittest discover -s tests -p test_relay.py` 运行本机真实 Caddy 中继集成测试（已验证 Caddy 2.11.7）；未设置该变量时跳过真实进程测试。主机不支持 IPv6 回环时，仅跳过中继测试中的 IPv6 跳转检查，仍验证 IPv4 转发和双向认证。
 
 自动测试使用临时数据及网络／SSH 替身，覆盖业务和 TUI 回归，不代表真实 DNS、所有目标设备、自启动、恢复或跨架构兼容性均已验收。当前不声明未经验证的平台支持范围。
 
@@ -72,7 +72,7 @@ py -3 -m venv .venv
 
 发布工作流位于 `.github/workflows/release.yml`，版本与发布逻辑位于 `tools/auto_release.py`。两个平台均通过测试、构建和来源证明后才发布资产；实际验收结果以触发提交的 Actions 结果为准。
 
-远端代码修改统一通过 GitHub 插件提交，可以将一轮本地改动整理成一个新提交，不要求保留全部本地提交历史。不使用 `gh` CLI、`git push`、CLI 登录或网页提交作为替代。插件需要 Contents 写权限，修改工作流还需 Workflows 写权限；工作流自己的令牌只在发布任务拥有 Contents 写权限，构建任务额外拥有 OIDC 和 Attestations 写权限。
+优先使用本地 Git 提交，通过 SSH 推送到 GitHub。也可以使用 T3 的源码管理工具或 GitHub 插件。仅在用户要求时推送，推送到 `main` 会触发正式发布。使用 GitHub 插件提交代码需要 Contents 写权限，修改工作流还需 Workflows 写权限。工作流自己的令牌只在发布任务拥有 Contents 写权限，构建任务额外拥有 OIDC 和 Attestations 写权限。
 
 自动发布使用固定的并发组，不取消正在运行的发布。GitHub concurrency 只保留一个等待中的运行，密集提交可能由最新等待提交取代中间提交；版本对应实际进入发布的提交，其提交历史仍保留全部变更。旧提交若落后于最新正式标签则拒绝发布，避免旧代码成为最新版本。
 
